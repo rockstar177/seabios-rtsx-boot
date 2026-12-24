@@ -1,0 +1,8 @@
+# build artefacts
+*.o
+*.d
+/build/
+# editor
+*.swp
+*~
+.vscode/
