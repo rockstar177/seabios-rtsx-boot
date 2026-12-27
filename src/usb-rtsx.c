@@ -63,15 +63,58 @@ usb_rtsx_process_op(struct disk_op_s *op)
 }
 
 // Enumeration entry point — claim the device and register the drive.
+
 int
 usb_rtsx_setup(struct usbdevice_s *usbdev)
 {
+    if (!CONFIG_RTSX) return -1;
     // TODO:
     //   1. confirm VID/PID == RTSX_VENDOR_ID/RTSX_PRODUCT_ID
+    struct usb_device_descriptor dinfo;
+    struct usb_ctrlrequest req;
+    req.wLength = sizeof (dinfo);
+    req.bRequestType= USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE;
+    req.bRequest = USB_REQ_GET_DESCRIPTOR;
+    req.wValue = USB_DT_DEVICE << 8;
+    req.wIndex = 0;
+    int ret = usb_send_default_control(usbdev->defpipe,&req, &dinfo);
+    if(ret)
+        return -1;
+    if(dinfo.idVendor != RTSX_VENDOR_ID || dinfo.idProduct != RTSX_PRODUCT_ID)
+        return -1;
+    // Allocate drive structure.
+    struct rtsxdrive_s *drive = malloc_fseg(sizeof(*drive));
+    if (!drive)
+    {
+        warn_noalloc();
+        return -1;
+    }
+    memset(drive, 0, sizeof(*drive));
     //   2. find the bulk IN/OUT endpoints
+    struct usb_pipe *inpipe = NULL, *outpipe = NULL;
+    struct usb_endpoint_descriptor *indesc = usb_find_desc(usbdev, USB_ENDPOINT_XFER_BULK, USB_DIR_IN);
+    struct usb_endpoint_descriptor *outdesc = usb_find_desc(usbdev, USB_ENDPOINT_XFER_BULK, USB_DIR_OUT);
+    if (!indesc || !outdesc)
+        goto fail;
+    inpipe = usb_alloc_pipe(usbdev, indesc);
+    outpipe = usb_alloc_pipe(usbdev, outdesc);
+    if (!inpipe || !outpipe)
+        goto fail;
+    drive->bulk_in  = inpipe;
+    drive->bulk_out = outpipe;
     //   3. init chip, init SD card, read capacity
     //   4. fill struct rtsxdrive_s, set drive.blksize = 512, drive.sectors
+    drive->drive.type = DTYPE_RTSX;
+    drive->drive.blksize = 512;
+    int prio = bootprio_find_usb(usbdev, 0);
+    boot_add_hd(&drive->drive, "RTS5129 SD", prio);
     //   5. boot_add_hd(&drv->drive, "RTS5129 SD", bootprio)
-    (void)usbdev;
+    dprintf(1, "usb_rtsx: hook hit\n");
+    return 0;
+fail:
+    dprintf(1, "Unable to configure RTSX_SYS device.\n");
+    free(drive);
+    usb_free_pipe(usbdev, inpipe);
+    usb_free_pipe(usbdev, outpipe);
     return -1;
 }

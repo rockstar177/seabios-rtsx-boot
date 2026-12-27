@@ -6,3 +6,5 @@
 *.swp
 *~
 .vscode/
+CMakeLists.txt.user
+build/CMakeCache.txt

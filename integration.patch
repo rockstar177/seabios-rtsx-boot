@@ -1,0 +1,109 @@
+diff --git a/Makefile b/Makefile
+index 4ccc2bee..45f3543c 100644
+--- a/Makefile
++++ b/Makefile
+@@ -33,7 +33,7 @@ SRCBOTH=misc.c stacks.c output.c string.c block.c cdrom.c disk.c	\
+     pnpbios.c vgahooks.c pcibios.c apm.c cp437.c hw/pci.c hw/timer.c	\
+     hw/rtc.c hw/dma.c hw/pic.c hw/ps2port.c hw/serialio.c hw/usb.c	\
+     hw/usb-uhci.c hw/usb-ohci.c hw/usb-ehci.c hw/usb-hid.c		\
+-    hw/usb-msc.c hw/usb-uas.c hw/blockcmd.c hw/floppy.c hw/ata.c	\
++    hw/usb-msc.c hw/usb-rtsx.c hw/usb-uas.c hw/blockcmd.c hw/floppy.c hw/ata.c	\
+     hw/ramdisk.c hw/lsi-scsi.c hw/esp-scsi.c hw/megasas.c		\
+     hw/mpt-scsi.c
+ SRC16=$(SRCBOTH)
+diff --git a/src/Kconfig b/src/Kconfig
+index 332b52d6..bd7b71c7 100644
+--- a/src/Kconfig
++++ b/src/Kconfig
+@@ -283,6 +283,12 @@ menu "Hardware support"
+         default y
+         help
+             Support USB BOT (bulk-only transport) disks.
++    config RTSX
++        depends on USB
++        bool "RTS5129 USB card reader boot"
++        default n
++        help
++            Boot from the Realtek RTS5129 vendor-class USB SD reader.
+     config USB_UAS
+         depends on USB && DRIVES
+         bool "UAS drives"
+diff --git a/src/block.c b/src/block.c
+index 1f600b85..fdb44e3f 100644
+--- a/src/block.c
++++ b/src/block.c
+@@ -21,6 +21,7 @@
+ #include "hw/virtio-blk.h" // process_virtio_blk_op
+ #include "hw/virtio-scsi.h" // virtio_scsi_process_op
+ #include "hw/nvme.h" // nvme_process_op
++#include "hw/usb-rtsx.h" // usb_rtsx_process_op
+ #include "malloc.h" // malloc_low
+ #include "output.h" // dprintf
+ #include "stacks.h" // call32
+@@ -591,6 +592,8 @@ process_op_32(struct disk_op_s *op)
+         return pvscsi_process_op(op);
+     case DTYPE_NVME:
+         return nvme_process_op(op);
++    case DTYPE_RTSX: 
++    	return usb_rtsx_process_op(op);
+     default:
+         return process_op_both(op);
+     }
+diff --git a/src/block.h b/src/block.h
+index 3af2d716..66a6a9f8 100644
+--- a/src/block.h
++++ b/src/block.h
+@@ -85,6 +85,8 @@ struct drive_s {
+ #define DTYPE_MPT_SCSI     0x84
+ #define DTYPE_SDCARD       0x90
+ #define DTYPE_NVME         0x91
++#define DTYPE_RTSX	   0x92
++
+ 
+ #define MAXDESCSIZE 80
+ 
+diff --git a/src/hw/usb.c b/src/hw/usb.c
+index 409da8c5..79434a1e 100644
+--- a/src/hw/usb.c
++++ b/src/hw/usb.c
+@@ -16,6 +16,7 @@
+ #include "usb-hid.h" // usb_keyboard_setup
+ #include "usb-hub.h" // usb_hub_setup
+ #include "usb-msc.h" // usb_msc_setup
++#include "usb-rtsx.h" // usb_rtsx driver
+ #include "usb-ohci.h" // ohci_setup
+ #include "usb-uas.h" // usb_uas_setup
+ #include "usb-uhci.h" // uhci_setup
+@@ -380,7 +381,7 @@ configure_usb_device(struct usbdevice_s *usbdev)
+             if (iface->bInterfaceClass == USB_CLASS_HUB
+                 || (iface->bInterfaceClass == USB_CLASS_MASS_STORAGE
+                     && (iface->bInterfaceProtocol == US_PR_BULK
+-                        || iface->bInterfaceProtocol == US_PR_UAS))
++                        || iface->bInterfaceProtocol == US_PR_UAS))|| (CONFIG_RTSX && iface->bInterfaceClass == USB_CLASS_VENDOR_SPEC)
+                 || (iface->bInterfaceClass == USB_CLASS_HID
+                     && iface->bInterfaceSubClass == USB_INTERFACE_SUBCLASS_BOOT))
+                 break;
+@@ -404,7 +405,10 @@ configure_usb_device(struct usbdevice_s *usbdev)
+             ret = usb_msc_setup(usbdev);
+         if (iface->bInterfaceProtocol == US_PR_UAS)
+             ret = usb_uas_setup(usbdev);
+-    } else
++  	}	
++     else if (iface->bInterfaceClass == USB_CLASS_VENDOR_SPEC)
++    	ret = usb_rtsx_setup(usbdev);
++     else
+         ret = usb_hid_setup(usbdev);
+     if (ret)
+         goto fail;
+diff --git a/src/hw/usb.h b/src/hw/usb.h
+index 887f2064..3fa969a9 100644
+--- a/src/hw/usb.h
++++ b/src/hw/usb.h
+@@ -166,6 +166,7 @@ struct usb_device_descriptor {
+ #define USB_CLASS_PRINTER               7
+ #define USB_CLASS_MASS_STORAGE          8
+ #define USB_CLASS_HUB                   9
++#define USB_CLASS_VENDOR_SPEC 		0xff
+ 
+ struct usb_config_descriptor {
+     u8  bLength;

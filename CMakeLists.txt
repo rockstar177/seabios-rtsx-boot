@@ -8,7 +8,6 @@ project(seabios_rtsx_boot C)
 # (Qt Creator, VS Code, CLion, ...) can index the sources, resolve includes
 # and give navigation / autocompletion. The target is EXCLUDE_FROM_ALL and is
 # never meant to link.
-
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)   # Qt Creator / clangd pick this up
 
@@ -16,11 +15,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)   # Qt Creator / clangd pick this up
 # <blockcmd.h>, ... resolve in the editor. Example:
 #
 #   cmake -B build \
-#     -DSEABIOS_SRC=~/Projects/Lenovo_G580_coreboot/coreboot/payloads/external/SeaBIOS/seabios/src
+#     -DSEABIOS_SRC=
 #
 # (adjust to wherever your SeaBIOS tree actually lives).
-set(SEABIOS_SRC "" CACHE PATH "~/Projects/Lenovo_G580_coreboot/coreboot/payloads/external/SeaBIOS/seabios/src")
 
+set(SEABIOS_SRC "" CACHE PATH
+    "Path to the SeaBIOS src/ dir coreboot builds (pass -DSEABIOS_SRC=...)")
 add_library(rtsx_index EXCLUDE_FROM_ALL
     src/usb-rtsx.c
 )
@@ -33,6 +33,7 @@ if(SEABIOS_SRC)
     target_include_directories(rtsx_index PRIVATE
         "${SEABIOS_SRC}"
         "${SEABIOS_SRC}/hw"
+        "${SEABIOS_SRC}/../out"
     )
 else()
     message(STATUS
@@ -42,3 +43,17 @@ endif()
 
 # Freestanding; never actually linked — code model only.
 set_target_properties(rtsx_index PROPERTIES LINKER_LANGUAGE C)
+
+
+# реальная сборка SeaBIOS (Makefile лежит на уровень выше src/)
+add_custom_target(seabios
+    COMMAND make -C "${SEABIOS_SRC}/.." -j
+    USES_TERMINAL
+    COMMENT "Building SeaBIOS")
+
+# запуск в QEMU
+add_custom_target(run_qemu
+    COMMAND qemu-system-x86_64 -bios "${SEABIOS_SRC}/../out/bios.bin" -serial stdio
+    USES_TERMINAL
+    DEPENDS seabios
+    COMMENT "Running SeaBIOS in QEMU")
