@@ -6,8 +6,6 @@
 //
 // This file may be distributed under the terms of the GNU LGPLv3 license.
 //
-// SKELETON — nothing implemented yet. See NOTES.md for the plan. The include
-// list and signatures mirror src/hw/usb-msc.c; verify against your SeaBIOS tree.
 
 #include "biosvar.h"    // GET_GLOBAL
 #include "block.h"      // struct drive_s, DISK_RET_*
@@ -19,6 +17,7 @@
 #include "usb.h"        // struct usbdevice_s, usb_send_bulk
 #include "usb-rtsx.h"
 #include "util.h"       // boot_add_hd
+
 
 // Realtek USB card reader identity (G580).
 #define RTSX_VENDOR_ID   0x0bda
@@ -108,7 +107,6 @@ usb_rtsx_setup(struct usbdevice_s *usbdev)
     drive->drive.blksize = 512;
     int prio = bootprio_find_usb(usbdev, 0);
     boot_add_hd(&drive->drive, "RTS5129 SD", prio);
-    //   5. boot_add_hd(&drv->drive, "RTS5129 SD", bootprio)
     dprintf(1, "usb_rtsx: hook hit\n");
     return 0;
 fail:
