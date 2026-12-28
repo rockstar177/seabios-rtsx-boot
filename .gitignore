@@ -8,3 +8,4 @@
 .vscode/
 CMakeLists.txt.user
 build/CMakeCache.txt
+build/
