@@ -24,7 +24,6 @@ set(SEABIOS_SRC "" CACHE PATH
 add_library(rtsx_index EXCLUDE_FROM_ALL
     src/usb-rtsx.c
 )
-
 target_include_directories(rtsx_index PRIVATE src)
 
 if(SEABIOS_SRC)
@@ -40,7 +39,7 @@ else()
         "SEABIOS_SRC not set — SeaBIOS headers won't resolve in the IDE. "
         "Pass -DSEABIOS_SRC=/path/to/seabios/src to fix navigation.")
 endif()
-
+add_compile_definitions(CONFIG_RTSX=1)
 # Freestanding; never actually linked — code model only.
 set_target_properties(rtsx_index PROPERTIES LINKER_LANGUAGE C)
 
