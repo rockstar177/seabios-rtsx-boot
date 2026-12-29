@@ -23,6 +23,7 @@ set(SEABIOS_SRC "" CACHE PATH
     "Path to the SeaBIOS src/ dir coreboot builds (pass -DSEABIOS_SRC=...)")
 add_library(rtsx_index EXCLUDE_FROM_ALL
     src/usb-rtsx.c
+    src/usb-rtsx.h
 )
 target_include_directories(rtsx_index PRIVATE src)
 

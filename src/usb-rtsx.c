@@ -44,15 +44,20 @@ struct rtsxdrive_s
     int package;
     unsigned char is_rts5179;
     // TODO: cached SD params (sector count, CSD-derived capacity, RCA, ...).
+    unsigned char ccs;
+    unsigned short rca;
+    unsigned int sectors;
 };
 
-void rtsx_usb_add_cmd(struct rtsxdrive_s *rstx, u8 cmd_type, u16 reg_addr, u8 mask, u8 data);
-int rtsx_usb_send_cmd(struct rtsxdrive_s *rtsx, u8 flag, int timeout);
+void rtsx_usb_add_cmd(struct rtsxdrive_s *rstx, unsigned char cmd_type, unsigned int reg_addr, unsigned char mask, unsigned char data);
+int rtsx_usb_send_cmd(struct rtsxdrive_s *rtsx, unsigned char flag, int timeout);
 int rtsx_usb_get_rsp(struct rtsxdrive_s *rtsx, int rsp_len, int timeout);
-int rtsx_usb_ep0_write_register(struct rtsxdrive_s *rtsx, u16 addr, u8 mask, u8 data);
-int rtsx_usb_ep0_read_register(struct rtsxdrive_s *rtsx, u16 addr, u8 *data);
+int rtsx_usb_ep0_write_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char mask, unsigned char data);
+int rtsx_usb_ep0_read_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char *data);
 static int rtsx_usb_init_chip(struct rtsxdrive_s *rtsx);
-
+static inline void rtsx_usb_init_cmd(struct rtsxdrive_s *rtsx);
+int rtsx_usb_write_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char mask, unsigned char data);
+int rtsx_usb_read_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char *data);
 /****************************************************************
  * Chip transport (from rtsx_usb.c)
  ****************************************************************/
@@ -64,10 +69,206 @@ static int rtsx_usb_init_chip(struct rtsxdrive_s *rtsx);
 /****************************************************************
  * SD card init + read (from rtsx_usb_sdmmc.c)
  ****************************************************************/
+static int sd_pull_ctl_enable_qfn24(struct rtsxdrive_s *rtsx) { (void)rtsx; return 0; }
+static int sd_pull_ctl_enable_lqfp48(struct rtsxdrive_s *rtsx) { (void)rtsx; return 0; }
+static int sd_power_on(struct rtsxdrive_s *rtsx)
+{
+    int err = 0;
 
-// TODO: CMD0/CMD8/ACMD41/CMD2/CMD3/CMD9/CMD7, 4-bit bus.
-// TODO: block read via CMD17/CMD18.
+    rtsx_usb_init_cmd(rtsx);
+    /* Start SD init at 3.3V, like the old rts5139 driver. */
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_PAD_CTL,
+                     SD_IO_USING_1V8, SD_IO_USING_3V3);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, LDO_POWER_CFG,
+                     TUNE_SD18_MASK, TUNE_SD18_3V3);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, CARD_SELECT, 0x07, SD_MOD_SEL);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, CARD_SHARE_MODE,
+                     CARD_SHARE_MASK, CARD_SHARE_SD);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, CARD_CLK_EN,
+                     SD_CLK_EN, SD_CLK_EN);
+    err = rtsx_usb_send_cmd(rtsx, MODE_C, 100);
+    if (err)
+        return err;
 
+    if (CHECK_PKG(rtsx, LQFP48))
+        err = sd_pull_ctl_enable_lqfp48(rtsx);
+    else
+        err = sd_pull_ctl_enable_qfn24(rtsx);
+    if (err)
+        return err;
+
+    err = rtsx_usb_write_register(rtsx, CARD_PWR_CTL,
+                                  POWER_MASK, PARTIAL_POWER_ON);
+    if (err)
+        return err;
+
+    msleep(1);
+
+    rtsx_usb_init_cmd(rtsx);
+    /* WA OCP issue: after OCP, there were problems with reopen card power */
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, CARD_PWR_CTL, POWER_MASK, POWER_ON);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, FPDCTL, SSC_POWER_MASK, SSC_POWER_DOWN);
+    err = rtsx_usb_send_cmd(rtsx, MODE_C, 100);
+    if (err)
+        return err;
+    msleep(20);
+    rtsx_usb_write_register(rtsx, FPDCTL, SSC_POWER_MASK, SSC_POWER_ON);
+    msleep(1);
+    rtsx_usb_init_cmd(rtsx);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, CARD_PWR_CTL,
+                     LDO3318_PWR_MASK, LDO_ON);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, CARD_OE,
+                     SD_OUTPUT_EN, SD_OUTPUT_EN);
+
+    return rtsx_usb_send_cmd(rtsx, MODE_C, 100);
+}
+static int sd_send_cmd(struct rtsxdrive_s *rtsx, u8 cmd_idx, u32 arg, u8 rsp_type, u8 *rsp)
+{
+    int err = 0;
+    int timeout = 100;
+    int i;
+    u8 *ptr;
+    int stat_idx = 0;
+    int len = 2;
+
+    dprintf(1, "%s: SD/MMC CMD %d, arg = 0x%08x\n",
+            __func__, cmd_idx, arg);
+    if (rsp_type == SD_RSP_TYPE_R1b)
+        timeout = 3000;
+    rtsx_usb_init_cmd(rtsx);
+
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_CMD0, 0xFF, 0x40 | cmd_idx);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_CMD1, 0xFF, (u8)(arg >> 24));
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_CMD2, 0xFF, (u8)(arg >> 16));
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_CMD3, 0xFF, (u8)(arg >> 8));
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_CMD4, 0xFF, (u8)arg);
+
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_CFG2, 0xFF, rsp_type);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, CARD_DATA_SOURCE,
+                     0x01, PINGPONG_BUFFER);
+    rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, SD_TRANSFER,
+                     0xFF, SD_TM_CMD_RSP | SD_TRANSFER_START);
+    rtsx_usb_add_cmd(rtsx, CHECK_REG_CMD, SD_TRANSFER,
+                     SD_TRANSFER_END | SD_STAT_IDLE,
+                     SD_TRANSFER_END | SD_STAT_IDLE);
+
+    if (rsp_type == SD_RSP_TYPE_R2) {
+        /* Read data from ping-pong buffer */
+        for (i = PPBUF_BASE2; i < PPBUF_BASE2 + 16; i++)
+            rtsx_usb_add_cmd(rtsx, READ_REG_CMD, (u16)i, 0, 0);
+        stat_idx = 16;
+    } else if (rsp_type != SD_RSP_TYPE_R0) {
+        /* Read data from SD_CMDx registers */
+        for (i = SD_CMD0; i <= SD_CMD4; i++)
+            rtsx_usb_add_cmd(rtsx, READ_REG_CMD, (u16)i, 0, 0);
+        stat_idx = 5;
+    }
+    len += stat_idx;
+
+    rtsx_usb_add_cmd(rtsx, READ_REG_CMD, SD_STAT1, 0, 0);
+
+    err = rtsx_usb_send_cmd(rtsx, MODE_CR, 100);
+    if (err) {
+        dprintf(1,
+                "rtsx_usb_send_cmd error (err = %d)\n", err);
+        goto out;
+    }
+
+    err = rtsx_usb_get_rsp(rtsx, len, timeout);
+    if (err || (rtsx->rsp_buf[0] & SD_TRANSFER_ERR))
+        return -1;
+
+    if (rsp_type == SD_RSP_TYPE_R0) {
+        err = 0;
+        goto out;
+    }
+
+    /* Skip result of CHECK_REG_CMD */
+    ptr = rtsx->rsp_buf + 1;
+
+    /* Check (Start,Transmission) bit of Response */
+    if ((ptr[0] & 0xC0) != 0) {
+        err = -1;
+        dprintf(1, "Invalid response bit\n");
+        goto out;
+    }
+
+    /* Check CRC7 */
+    if (!(rsp_type & SD_NO_CHECK_CRC7)) {
+        if (ptr[stat_idx] & SD_CRC7_ERR) {
+            err = -1;
+            dprintf(1, "CRC7 error\n");
+            goto out;
+        }
+    }
+
+    if (rsp_type == SD_RSP_TYPE_R2) {
+        ptr[16] = 1;
+        if (rsp)
+            memcpy(rsp, ptr + 1, 16);
+    } else {
+        if (rsp)
+            memcpy(rsp, ptr + 1, 4);
+    }
+
+out:
+    return err;
+}
+
+static int sd_card_init(struct rtsxdrive_s *rtsx)
+{
+    u8 rsp[16];
+    u32 ocr = 0, hcs = 0;
+    int i, ret;
+
+    ret = sd_power_on(rtsx);
+    if (ret) return ret;
+    rtsx_usb_write_register(rtsx, SD_CFG1, SD_CLK_DIVIDE_MASK, SD_CLK_DIVIDE_128);
+
+    sd_send_cmd(rtsx, 0, 0, SD_RSP_TYPE_R0, NULL);               // CMD0 idle
+
+    ret = sd_send_cmd(rtsx, 8, 0x1AA, SD_RSP_TYPE_R7, rsp);      // CMD8
+    if (ret == 0 && rsp[3] == 0xAA)                              // паттерн эхнулся → SDv2
+        hcs = (1u << 30);
+
+    for (i = 0; i < 1000; i++) {                                 // ACMD41
+        sd_send_cmd(rtsx, 55, 0, SD_RSP_TYPE_R1, rsp);           // CMD55
+        ret = sd_send_cmd(rtsx, 41, hcs | 0x00FF8000, SD_RSP_TYPE_R3, rsp);
+        if (ret) return ret;
+        ocr = (rsp[0]<<24)|(rsp[1]<<16)|(rsp[2]<<8)|rsp[3];
+        if (ocr & (1u << 31)) break;                            // карта готова
+        msleep(5);
+    }
+    if (!(ocr & (1u << 31))) return -1;                         // таймаут
+    rtsx->ccs = (ocr & (1u << 30)) ? 1 : 0;                     // SDHC?
+
+    sd_send_cmd(rtsx, 2, 0, SD_RSP_TYPE_R2, rsp);               // CMD2 CID
+
+    ret = sd_send_cmd(rtsx, 3, 0, SD_RSP_TYPE_R6, rsp);         // CMD3
+    if (ret) return ret;
+    rtsx->rca = (rsp[0] << 8) | rsp[1];                        // RCA в старших 16 битах
+
+    sd_send_cmd(rtsx, 9, (u32)rtsx->rca << 16, SD_RSP_TYPE_R2, rsp); // CMD9 CSD
+    u8 csd_struct = (rsp[0] >> 6) & 0x03;
+
+    if (csd_struct == 1) {
+        /* CSD v2 — SDHC/SDXC, адресация блоками */
+        u32 c_size = ((u32)(rsp[7] & 0x3F) << 16) | ((u32)rsp[8] << 8) | rsp[9];
+        rtsx->sectors = (c_size + 1) * 1024;      /* (C_SIZE+1) * 512КБ / 512Б */
+    } else {
+        /* CSD v1 — SDSC, адресация байтами */
+        u8  read_bl_len = rsp[5] & 0x0F;
+        u32 c_size      = ((u32)(rsp[6] & 0x03) << 10) | ((u32)rsp[7] << 2) | (rsp[8] >> 6);
+        u8  c_size_mult = ((rsp[9] & 0x03) << 1) | (rsp[10] >> 7);
+        u32 blocknr = (c_size + 1) << (c_size_mult + 2);
+        u32 block_len = 1u << read_bl_len;
+        rtsx->sectors = (blocknr * block_len) >> 9;   /* байты / 512 */
+    }
+    dprintf(1, "rtsx: SD %u sectors (%u MiB)\n", rtsx->sectors, rtsx->sectors >> 11);
+
+    sd_send_cmd(rtsx, 7, (u32)rtsx->rca << 16, SD_RSP_TYPE_R1b, rsp); // CMD7 select
+    return 0;
+}
 
 /****************************************************************
  * SeaBIOS block interface
@@ -127,6 +328,7 @@ usb_rtsx_setup(struct usbdevice_s *usbdev)
     //   3. init chip, init SD card, read capacity
     if (rtsx_usb_init_chip(drive))
         goto fail;
+    if(sd_card_init(drive))
     //   4. fill struct rtsxdrive_s, set drive.blksize = 512, drive.sectors
     drive->drive.type = DTYPE_RTSX;
     drive->drive.blksize = 512;
@@ -142,14 +344,14 @@ fail:
     return -1;
 }
 
-void rtsx_usb_add_cmd(struct rtsxdrive_s *rstx, u8 cmd_type, u16 reg_addr, u8 mask, u8 data)
+void rtsx_usb_add_cmd(struct rtsxdrive_s *rstx, unsigned char cmd_type, unsigned int reg_addr, unsigned char mask, unsigned char data)
 {
     int i = 0;
     if (rstx->cmd_idx < (IOBUF_SIZE - CMD_OFFSET) / 4)
     {
         i = CMD_OFFSET + rstx->cmd_idx * 4;
-        rstx->cmd_buf[i++] = ((cmd_type & 0x03) << 6) | (u8)((reg_addr >> 8) & 0x3F);
-        rstx->cmd_buf[i++] = (u8)reg_addr;
+        rstx->cmd_buf[i++] = ((cmd_type & 0x03) << 6) | (unsigned char)((reg_addr >> 8) & 0x3F);
+        rstx->cmd_buf[i++] = (unsigned char)reg_addr;
         rstx->cmd_buf[i++] = mask;
         rstx->cmd_buf[i++] = data;
         rstx->cmd_idx++;
@@ -161,12 +363,12 @@ static inline void rtsx_usb_init_cmd(struct rtsxdrive_s *rtsx)
     rtsx->cmd_idx = 0;
     rtsx->cmd_buf[PACKET_TYPE] = BATCH_CMD;
 }
-int rtsx_usb_send_cmd(struct rtsxdrive_s *rtsx, u8 flag, int timeout)
+int rtsx_usb_send_cmd(struct rtsxdrive_s *rtsx, unsigned char flag, int timeout)
 {
     int ret;
 
-    rtsx->cmd_buf[CNT_H] = (u8)(rtsx->cmd_idx >> 8);
-    rtsx->cmd_buf[CNT_L] = (u8)(rtsx->cmd_idx);
+    rtsx->cmd_buf[CNT_H] = (unsigned char)(rtsx->cmd_idx >> 8);
+    rtsx->cmd_buf[CNT_L] = (unsigned char)(rtsx->cmd_idx);
     rtsx->cmd_buf[STAGE_FLAG] = flag;
 
     ret = usb_send_bulk(rtsx->bulk_out, USB_DIR_OUT, rtsx->cmd_buf, rtsx->cmd_idx * 4 + CMD_OFFSET);
@@ -184,25 +386,25 @@ int rtsx_usb_get_rsp(struct rtsxdrive_s *rtsx, int rsp_len, int timeout)
     rsp_len = ALIGN(rsp_len, 4);
     return usb_send_bulk(rtsx->bulk_in, USB_DIR_IN, rtsx->rsp_buf, rsp_len);
 }
-int rtsx_usb_ep0_write_register(struct rtsxdrive_s *rtsx, u16 addr, u8 mask, u8 data)
+int rtsx_usb_ep0_write_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char mask, unsigned char data)
 {
     struct usb_ctrlrequest req;
-    u16 a = addr | (EP0_WRITE_REG_CMD << EP0_OP_SHIFT);
+    unsigned int a = addr | (EP0_WRITE_REG_CMD << EP0_OP_SHIFT);
     req.bRequestType = USB_DIR_OUT|USB_TYPE_VENDOR|USB_RECIP_DEVICE;
     req.bRequest = RTSX_USB_REQ_REG_OP;
-    req.wValue = (u16)((a << 8) | (a >> 8));
+    req.wValue = (unsigned int)((a << 8) | (a >> 8));
     req.wIndex = mask | (data << 8);
     req.wLength = 0;
     int ret = usb_send_default_control(rtsx->pusb_dev->defpipe, &req, NULL);
     return ret;
 }
-int rtsx_usb_ep0_read_register(struct rtsxdrive_s *rtsx, u16 addr, u8 *data)
+int rtsx_usb_ep0_read_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char *data)
 {
     struct usb_ctrlrequest req;
-    u16 a = addr | (EP0_READ_REG_CMD << EP0_OP_SHIFT);
+    unsigned int a = addr | (EP0_READ_REG_CMD << EP0_OP_SHIFT);
     req.bRequestType = USB_DIR_IN|USB_TYPE_VENDOR|USB_RECIP_DEVICE;
     req.bRequest = RTSX_USB_REQ_REG_OP;
-    req.wValue = (u16)((a << 8) | (a >> 8));
+    req.wValue = (unsigned int)((a << 8) | (a >> 8));
     req.wIndex = 0;
     req.wLength = 1;
     int ret = usb_send_default_control(rtsx->pusb_dev->defpipe,&req, data);
@@ -212,13 +414,13 @@ static void rtsx_usb_clear_fsm_err(struct rtsxdrive_s *rtsx)
 {
     rtsx_usb_ep0_write_register(rtsx, SFSM_ED, 0xf8, 0xf8);
 }
-int rtsx_usb_write_register(struct rtsxdrive_s *rtsx, u16 addr, u8 mask, u8 data)
+int rtsx_usb_write_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char mask, unsigned char data)
 {
     rtsx_usb_init_cmd(rtsx);
     rtsx_usb_add_cmd(rtsx, WRITE_REG_CMD, addr, mask, data);
     return rtsx_usb_send_cmd(rtsx, MODE_C, 100);
 }
-int rtsx_usb_read_register(struct rtsxdrive_s *rtsx, u16 addr, u8 *data)
+int rtsx_usb_read_register(struct rtsxdrive_s *rtsx, unsigned int addr, unsigned char *data)
 {
     int ret;
 
@@ -240,7 +442,7 @@ int rtsx_usb_read_register(struct rtsxdrive_s *rtsx, u16 addr, u8 *data)
 
     return 0;
 }
-static int rtsx_usb_write_phy_register(struct rtsxdrive_s *rtsx, u8 addr, u8 val)
+static int rtsx_usb_write_phy_register(struct rtsxdrive_s *rtsx, unsigned char addr, unsigned char val)
 {
     rtsx_usb_init_cmd(rtsx);
 
@@ -260,7 +462,7 @@ static int rtsx_usb_write_phy_register(struct rtsxdrive_s *rtsx, u8 addr, u8 val
 static int rtsx_usb_reset_chip(struct rtsxdrive_s *rtsx)
 {
     int ret;
-    u8 val;
+    unsigned char val;
 
     rtsx_usb_init_cmd(rtsx);
 
@@ -316,11 +518,10 @@ static int rtsx_usb_reset_chip(struct rtsxdrive_s *rtsx)
     return 0;
 }
 
-
 static int rtsx_usb_init_chip(struct rtsxdrive_s *rtsx)
 {
     int ret;
-    u8 val;
+    unsigned char val;
 
     rtsx_usb_clear_fsm_err(rtsx);
 
