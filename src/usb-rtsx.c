@@ -4,8 +4,7 @@
 // (not USB Mass Storage), so SeaBIOS needs this driver to init the chip,
 // bring up the SD card and read sectors at boot.
 //
-// This file may be distributed under the terms of the GNU LGPLv3 license.
-//
+// This file may be distributed under the terms of the GNU GPLv2 license.
 
 #include "biosvar.h"    // GET_GLOBAL
 #include "block.h"      // struct drive_s, DISK_RET_*

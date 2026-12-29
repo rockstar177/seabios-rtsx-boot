@@ -4,27 +4,39 @@ A SeaBIOS payload driver that makes the **Realtek RTS5129 USB card reader**
 bootable on the Lenovo G580 (and other HM76 IdeaPads) running
 [coreboot](https://www.coreboot.org/) with a SeaBIOS payload.
 
-> **Status: skeleton builds.** Enumeration and drive registration are
-> implemented and compile into SeaBIOS. The chip transport, SD-card init and
-> the read path are still stubs — they need the real board to bring up, so the
-> driver does not boot a card yet.
+> **Status: builds; driver logically complete, hardware test pending.**
+> Enumeration, drive registration, the RTS5129 chip transport, the full
+> SD-card init and the CMD17 read path are all implemented and compile into
+> SeaBIOS — and into a working `coreboot.rom`. The one thing left is bring-up
+> on the real board: there is no RTS5129 in QEMU, so the card-read path can
+> only be verified on hardware.
 
-### What works
+### What works (compiles into the image)
 - Claims the vendor-class RTS5129 during USB enumeration (SeaBIOS ignores
   class `0xFF` out of the box).
 - VID/PID guard (`0bda:0129`) via the full device descriptor.
 - Finds the bulk IN/OUT endpoints and allocates the pipes.
+- **Chip transport:** command batches (`'RTCR'`), `send_cmd` / `get_rsp`,
+  EP0 register read/write, and `seq_read_register` + `read_ppbuf` (ping-pong
+  buffer read-out).
+- **Chip init:** version / package (QFN24 vs LQFP48) / rts5179 detection,
+  OCP and non-crystal (PHY) setup, reset sequence.
+- **SD-card init:** power-on at 3.3 V, then CMD0 / CMD8 / ACMD41 / CMD2 /
+  CMD3 / CMD9 / CMD7, with **CSD v1/v2** capacity parse into `drive.sectors`.
+- **Read path:** `sd_read_block` (CMD17, one 512-byte block via normal-read +
+  ping-pong buffer) and the `CMD_READ` dispatch in `usb_rtsx_process_op`
+  (looped per block).
 - Registers a `struct drive_s` (`DTYPE_RTSX`) through `boot_add_hd`, and wires
   `block.c` dispatch to the driver's `process_op`.
-- Builds cleanly into SeaBIOS; the firmware boots in QEMU (the RTSX path itself
-  can't be exercised there — QEMU has no RTS5129 — so it is verified on real
-  hardware).
+- Builds cleanly into SeaBIOS (0 warnings from the driver) and into a working
+  `coreboot.rom`; the firmware boots in QEMU (the RTSX path itself can't be
+  exercised there — QEMU has no RTS5129).
 
-### Not done yet (needs the board)
-- RTS5129 chip transport (register read/write, command batches).
-- SD-card init (CMD0 / CMD8 / ACMD41 / CMD2 / CMD3 / CMD9 / CMD7, 4-bit bus)
-  and capacity (`drive.sectors`).
-- The `CMD_READ` body in `usb_rtsx_process_op` (CMD17 / CMD18).
+### Not verified yet (needs the board)
+- Everything above is **code-complete but untested on real hardware** — the
+  register sequences, timing, and SD bring-up have never talked to a physical
+  RTS5129 + card. Bring-up is pending (POST-card / early serial log on the
+  G580).
 
 ## Why this is needed
 
@@ -43,11 +55,11 @@ Boot only needs the **read path**:
 
 1. Enumerate and claim the RTS5129. *(done)*
 2. Initialise the chip, bring the SD card to a readable state (CMD0 / CMD8 /
-   ACMD41 / CMD2 / CMD3 / CMD7, switch to 4-bit). *(todo — hardware)*
+   ACMD41 / CMD2 / CMD3 / CMD9 / CMD7). *(code done; untested on hw)*
 3. Register a `struct drive_s` and expose it via `boot_add_hd` so int13h sees
    it. *(done)*
-4. Translate LBA reads to CMD17 / CMD18 over the rtsx bulk transfer.
-   *(todo — hardware)*
+4. Translate LBA reads to CMD17 over the rtsx bulk transfer, one 512-byte
+   block at a time. *(code done; untested on hw)*
 
 Write, format and hot-plug are **out of scope** — the card is inserted before
 power-on and only read at boot.
@@ -59,8 +71,10 @@ power-on and only read at boot.
 - `drivers/mmc/host/rtsx_usb_sdmmc.c` — SD command layer: `sd_send_cmd_get_rsp`,
   `sd_read_data`, card init.
 
-Used as protocol reference only — no kernel code is copied. The SeaBIOS side is
-modelled on `src/hw/usb-msc.c` and `src/hw/usb-uas.c`.
+The transport and SD layers were **ported and adapted** from these GPL-2.0
+drivers (register maps, command-packet format and the SD init sequence), then
+reshaped for freestanding SeaBIOS C. The SeaBIOS side is modelled on
+`src/hw/usb-msc.c` and `src/hw/usb-uas.c`.
 
 ## Build / integration
 
@@ -82,6 +96,13 @@ SeaBIOS tree that coreboot builds as its payload:
    `CONFIG_RTSX=y`.
 4. Rebuild coreboot (`make`), which rebuilds SeaBIOS.
 
+Apply the patch with **one** tool only — `git apply` *or* `patch -p1`, never
+both (answering `y` to `patch`'s "Assume -R?" reverses it). When SeaBIOS is the
+coreboot payload, point `CONFIG_PAYLOAD_FILE` at an **out-of-tree** copy of
+`bios.bin.elf` (a symlink is fine), not at a path inside
+`payloads/external/SeaBIOS/`, or coreboot tries to re-fetch and rebuild SeaBIOS
+itself.
+
 See [`NOTES.md`](NOTES.md) for the integration points in more detail.
 
 ### Development (IDE / QEMU)
@@ -99,10 +120,16 @@ It also defines two convenience targets: `seabios` (runs the SeaBIOS `make`) and
 
 ## License
 
-LGPL-3.0, to stay consistent with SeaBIOS (also LGPLv3) — see
-[`COPYING`](COPYING) (GPLv3) and [`COPYING.LESSER`](COPYING.LESSER) (LGPLv3).
-The Linux reference drivers are GPL-2.0 and are used only to understand the
-protocol; no kernel code is reproduced here.
+**GPL-2.0-only.** The chip-transport and SD-init layers are adapted from the
+Linux `rtsx_usb` / `rtsx_usb_sdmmc` drivers, which are GPL-2.0-only; a derivative
+of them can only be distributed under GPL-2.0, so the whole driver takes that
+license. See [`COPYING`](COPYING) for the full text. Provided **as is**, without
+warranty.
+
+Note: SeaBIOS itself is LGPLv3, which is not license-compatible with
+GPL-2.0-only. This has no effect on using these source files to build your own
+image — it only means the driver cannot be merged into the upstream SeaBIOS tree
+as-is.
 
 ## Hardware
 

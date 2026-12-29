@@ -1,6 +1,6 @@
 // RTS5129 USB card-reader boot driver for SeaBIOS — header.
 //
-// This file may be distributed under the terms of the GNU LGPLv3 license.
+// This file may be distributed under the terms of the GNU GPLv2 license.
 #ifndef __USB_RTSX_H
 #define __USB_RTSX_H
 #define IOBUF_SIZE 1024
