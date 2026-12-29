@@ -177,7 +177,17 @@
 #define SC_SEND_CSD             ((9<<8) | SCB_R136)
 #define SC_ALL_SEND_CID         ((2<<8) | SCB_R136)
 #define SC_SEND_RELATIVE_ADDR   ((3<<8) | SCB_R48)
-
+#define STAGE_DI    0x02
+#define STAGE_DO    0x04
+#define MODE_CDIR   (STAGE_R | STAGE_DI)
+#define MODE_CDOR   (STAGE_R | STAGE_DO)
+#define	SD_CALCULATE_CRC7		0x00
+#define	SD_CHECK_CRC16			0x00
+#define	SD_NO_WAIT_BUSY_END		0x00
+#define	SD_CHECK_CRC7			0x00
+#define	SD_RSP_LEN_6			0x01
+#define SEQ_READ		1
+#define RING_BUFFER 0x00
 struct usbdevice_s;
 struct disk_op_s;
 // Called from the USB enumeration path when an RTS5129 is found.
